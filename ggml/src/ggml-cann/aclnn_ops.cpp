@@ -4326,10 +4326,299 @@ static void ggml_cann_gated_delta_net_naive(ggml_backend_cann_context & ctx, ggm
 
                 // Step 4: Output  attn = M @ q * scale
                 const size_t attn_off = ((s * n_tokens * H + t * H + h) * S_v) * nb_f32;
-                acl_tensor_ptr acl_attn = ggml_cann_create_tensor(
-                    dst->data, ACL_FLOAT, nb_f32, ne_vec, nb_vec, 1, ACL_FORMAT_ND, attn_off);
-                GGML_CANN_CALL_ACLNN_OP(ctx, Mv, acl_s_mat.get(), acl_q.get(), acl_attn.get(), 1);
+                float *attn_ptr = (float *)((char *)dst->data + attn_off);
+                acl_tensor_ptr acl_attn_out = ggml_cann_create_tensor(attn_ptr, ACL_FLOAT, nb_f32, ne_vec, nb_vec, 1, ACL_FORMAT_ND);
+                GGML_CANN_CALL_ACLNN_OP(ctx, Mv, acl_s_mat.get(), acl_q.get(), acl_attn_out.get(), 1);
+                aclnn_muls(ctx, acl_attn_out.get(), scale, nullptr, true);
+            }
+        }
+    }
+}
+
+static void ggml_cann_gated_delta_net_math(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    // semantic path using lower-level ACL math operators
+    // (already ensured conditions: kda=0, t<=8, H,S_v<=256, contiguous)
+    ggml_tensor * src_q     = dst->src[0];
+    ggml_tensor * src_k     = dst->src[1];
+    ggml_tensor * src_v     = dst->src[2];
+    ggml_tensor * src_g     = dst->src[3];
+    ggml_tensor * src_beta  = dst->src[4];
+    ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    const size_t nb_f32 = sizeof(float);
+    const int64_t state_elems = S_v * S_v * H * n_seqs;
+    const size_t state_out_offset = (S_v * H * n_tokens * n_seqs) * nb_f32;
+
+    // copy state block before update
+    memcpy((char *)dst->data + state_out_offset, src_state->data, state_elems * nb_f32);
+
+    int64_t ne_mat[2] = { S_v, S_v };
+    size_t  nb_mat[2] = { nb_f32, nb_f32 * S_v };
+    int64_t ne_vec_col[2] = { S_v, 1 };
+    size_t  nb_vec_col[2] = { nb_f32, nb_f32 * S_v };
+    int64_t ne_vec_row[2] = { 1, S_v };
+    size_t  nb_vec_row[2] = { nb_f32 * S_v, nb_f32 };
+
+    for (int64_t s = 0; s < n_seqs; s++) {
+        for (int64_t h = 0; h < H; h++) {
+            float *state_ptr = (float *)((char *)dst->data + state_out_offset + ((s * H + h) * S_v * S_v) * nb_f32);
+            acl_tensor_ptr acl_state = ggml_cann_create_tensor(state_ptr, ACL_FLOAT, nb_f32, ne_mat, nb_mat, 2);
+
+            for (int64_t t = 0; t < n_tokens; t++) {
+                float *q_ptr = (float *)((char *)src_q->data + h * src_q->nb[1] + t * src_q->nb[2] + s * src_q->nb[3]);
+                float *k_ptr = (float *)((char *)src_k->data + h * src_k->nb[1] + t * src_k->nb[2] + s * src_k->nb[3]);
+                float *v_ptr = (float *)((char *)src_v->data + h * src_v->nb[1] + t * src_v->nb[2] + s * src_v->nb[3]);
+
+                float beta_val = *(float *)((char *)src_beta->data + h * src_beta->nb[1] + t * src_beta->nb[2] + s * src_beta->nb[3]);
+                float g_val    = *(float *)((char *)src_g->data + h * src_g->nb[1] + t * src_g->nb[2] + s * src_g->nb[3]);
+
+                acl_tensor_ptr acl_q = ggml_cann_create_tensor(q_ptr, ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+                acl_tensor_ptr acl_k = ggml_cann_create_tensor(k_ptr, ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+                acl_tensor_ptr acl_k_t = ggml_cann_create_tensor(k_ptr, ACL_FLOAT, nb_f32, ne_vec_row, nb_vec_row, 2);
+                acl_tensor_ptr acl_v = ggml_cann_create_tensor(v_ptr, ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+
+                // state decay: state *= exp(g)
+                if (g_val != 0.0f) {
+                    aclnn_muls(ctx, acl_state.get(), expf(g_val), nullptr, true);
+                }
+
+                // m_k = state @ k
+                ggml_cann_pool_alloc mk_alloc(ctx.pool(), S_v * nb_f32);
+                acl_tensor_ptr acl_mk = ggml_cann_create_tensor(mk_alloc.get(), ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+                GGML_CANN_CALL_ACLNN_OP(ctx, Mv, acl_state.get(), acl_k.get(), acl_mk.get(), 1);
+
+                // delta = (v - m_k) * beta
+                ggml_cann_pool_alloc delta_alloc(ctx.pool(), S_v * nb_f32);
+                acl_tensor_ptr acl_delta = ggml_cann_create_tensor(delta_alloc.get(), ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+                aclnn_sub(ctx, acl_v.get(), acl_mk.get(), acl_delta.get());
+                aclnn_muls(ctx, acl_delta.get(), beta_val, nullptr, true);
+
+                // outer = delta @ k^T
+                ggml_cann_pool_alloc outer_alloc(ctx.pool(), S_v * S_v * nb_f32);
+                acl_tensor_ptr acl_outer = ggml_cann_create_tensor(outer_alloc.get(), ACL_FLOAT, nb_f32, ne_mat, nb_mat, 2);
+                GGML_CANN_CALL_ACLNN_OP(ctx, Mm, acl_delta.get(), acl_k_t.get(), acl_outer.get(), 2);
+
+                // state += outer
+                aclnn_add(ctx, acl_state.get(), acl_outer.get(), nullptr);
+
+                // attn = scale * state @ q
+                float *attn_ptr = (float *)((char *)dst->data + (h * dst->nb[1] + t * dst->nb[2] + s * dst->nb[3]));
+                acl_tensor_ptr acl_attn = ggml_cann_create_tensor(attn_ptr, ACL_FLOAT, nb_f32, ne_vec_col, nb_vec_col, 2);
+                GGML_CANN_CALL_ACLNN_OP(ctx, Mv, acl_state.get(), acl_q.get(), acl_attn.get(), 1);
                 aclnn_muls(ctx, acl_attn.get(), scale, nullptr, true);
+            }
+        }
+    }
+}
+
+// ggml_cann_gated_delta_net_batched
+//
+// Head-parallel implementation of the Gated Delta Net recurrence.
+//
+// CANN's aclnnBatchMatMul accepts rank-3 tensors only: [batch, M, K] @ [batch, K, N].
+// The n_seqs sequences have non-uniform strides across the batch dimension when
+// viewed as [n_seqs*H, S, S] (seq boundary stride ≠ head stride), so we keep a
+// thin outer loop over n_seqs and batch all H heads per sequence using 3-D BMM.
+//
+// Per sequence s, per timestep t:
+//   Step 1 – Decay   M[H,S,S] *= exp(g)
+//     KDA:    g_exp[H,S] broadcast as [H,1,S] → M[h,j,i] *= exp(g[h,i])
+//     Scalar: g_exp[H]   broadcast as [H,1,1] → M[h,:,:] *= exp(g[h])
+//   Step 2 – Mk = M @ k_col    [H,S,S] @ [H,S,1] → [H,S,1]
+//   Step 3 – delta = (v - Mk) * beta              → [H,S]
+//   Step 4 – M += outer(delta, k)   [H,S,1] @ [H,1,S] → [H,S,S]
+//   Step 5 – o = M @ q * scale      [H,S,S] @ [H,S,1] → [H,S,1]
+//
+// Kernel launches: ~6 * n_seqs * n_tokens
+//   vs. naive: ~6 * n_seqs * H * n_tokens  (H× reduction)
+//
+// n_seqs is typically 1–4 in practice, so the outer loop is negligible.
+//
+// GGML→CANN convention: ne[] is REVERSED by create_tensor.
+//   ne=[S,S,H] → CANN [H,S,S],   ne=[1,S,H] → CANN [H,S,1],  etc.
+//
+// Preconditions (checked by caller):
+//   - no GQA: neq1==H, nek1==H, neq3==n_seqs, nek3==n_seqs
+//   - F32 contiguous q, k, v, g, beta
+static void ggml_cann_gated_delta_net_batched(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * src_q     = dst->src[0];
+    ggml_tensor * src_k     = dst->src[1];
+    ggml_tensor * src_v     = dst->src[2];
+    ggml_tensor * src_g     = dst->src[3];
+    ggml_tensor * src_beta  = dst->src[4];
+    ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    const bool    kda      = (src_g->ne[0] == S_v);
+    const float   scale    = 1.0f / sqrtf((float)S_v);
+    const size_t  F32      = sizeof(float);
+
+    // Output: [attn_scores | new_states]
+    //   attn:  [S_v, H, n_tokens, n_seqs]  = S_v*H*n_tokens*n_seqs floats
+    //   state: [S_v, S_v, H, n_seqs]       starts after attn
+    const size_t state_off = (size_t)(S_v * H * n_tokens * n_seqs) * F32;
+
+    // Copy input state → output state region (updated in-place below)
+    {
+        int64_t ne_flat[1] = { S_v * S_v * H * n_seqs };
+        size_t  nb_flat[1] = { F32 };
+        auto acl_sin  = ggml_cann_create_tensor(src_state->data, ACL_FLOAT, F32, ne_flat, nb_flat, 1);
+        auto acl_sout = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32, ne_flat, nb_flat, 1,
+                                                ACL_FORMAT_ND, state_off);
+        cann_copy(ctx, acl_sin.get(), acl_sout.get());
+    }
+
+    // ── Temporary buffers (pre-allocated once, reused every (s,t)) ──────────
+    //   g_exp:  [H * (kda ? S_v : 1)]  – exp(g) for current (s,t)
+    //   mk:     [H * S_v]              – result of M @ k
+    //   delta:  [H * S_v]              – (v - mk) * beta
+    //   outer:  [H * S_v * S_v]        – rank-1 update delta ⊗ k^T
+    ggml_cann_pool_alloc g_exp_alloc(ctx.pool(), (size_t)H * (kda ? S_v : 1) * F32);
+    ggml_cann_pool_alloc mk_alloc   (ctx.pool(), (size_t)H * S_v * F32);
+    ggml_cann_pool_alloc delta_alloc(ctx.pool(), (size_t)H * S_v * F32);
+    ggml_cann_pool_alloc outer_alloc(ctx.pool(), (size_t)H * S_v * S_v * F32);
+
+    // ── 3-D shape/stride descriptors (GGML order; reversed by create_tensor) ─
+    //
+    //   ne=[S,S,H] → CANN [H,S,S]  (state matrix,   batch=H)
+    //   ne=[1,S,H] → CANN [H,S,1]  (column vec,     batch=H)
+    //   ne=[S,1,H] → CANN [H,1,S]  (row vec,        batch=H)
+    //   ne=[S,  H] → CANN [H,S]    (flat vec,        batch=H)
+    //   ne=[1,  H] → CANN [H,1]    (scalar per head, batch=H)
+    //
+    // Stride derivation examples (elem strides after reversal → CANN strides):
+    //   ne=[1,S,H], nb=[F32, F32, S*F32]:
+    //     elem [1,1,S] → rev → [S,1,1] for [H,S,1]: k[h][i][0] at h*S+i ✓
+    //   ne=[S,1,H], nb=[F32, S*F32, S*F32]:
+    //     elem [1,S,S] → rev → [S,S,1] for [H,1,S]: k[h][0][j] at h*S+j ✓
+
+    int64_t ne_M[3]   = { S_v, S_v, H };
+    size_t  nb_M[3]   = { F32, (size_t)S_v*F32, (size_t)S_v*S_v*F32 };
+    int64_t ne_col[3] = { 1, S_v, H };
+    size_t  nb_col[3] = { F32, F32, (size_t)S_v*F32 };
+    int64_t ne_row[3] = { S_v, 1, H };
+    size_t  nb_row[3] = { F32, (size_t)S_v*F32, (size_t)S_v*F32 };
+    int64_t ne_vec[2] = { S_v, H };
+    size_t  nb_vec[2] = { F32, (size_t)S_v*F32 };
+
+    for (int64_t s = 0; s < n_seqs; s++) {
+        // State M for seq s: CANN [H, S_v, S_v] starting at s_base
+        const size_t s_base = state_off + (size_t)(s * H * S_v * S_v) * F32;
+
+        for (int64_t t = 0; t < n_tokens; t++) {
+
+            // ── Step 1: Decay  M_h *= exp(g_h) ──────────────────────────────
+            {
+                const size_t g_off = (size_t)(s * src_g->nb[3] + t * src_g->nb[2]);
+
+                if (kda) {
+                    // g slice [H, S_v] at (s,t)
+                    int64_t ne_g[2]     = { S_v, H };
+                    size_t  nb_g_src[2] = { (size_t)src_g->nb[0], (size_t)src_g->nb[1] };
+                    size_t  nb_g_tmp[2] = { F32, (size_t)S_v*F32 };
+                    auto acl_g_src = ggml_cann_create_tensor(src_g->data, ACL_FLOAT, F32,
+                                         ne_g, nb_g_src, 2, ACL_FORMAT_ND, g_off);
+                    auto acl_g_exp = ggml_cann_create_tensor(g_exp_alloc.get(), ACL_FLOAT, F32,
+                                         ne_g, nb_g_tmp, 2);
+                    cann_copy(ctx, acl_g_src.get(), acl_g_exp.get());
+                    aclnn_exp(ctx, acl_g_exp.get());
+                    // Broadcast as CANN [H,1,S] → M[h,j,i] *= exp(g[h,i])
+                    auto acl_g_bc = ggml_cann_create_tensor(g_exp_alloc.get(), ACL_FLOAT, F32,
+                                         ne_row, nb_row, 3);
+                    auto acl_M    = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                         ne_M, nb_M, 3, ACL_FORMAT_ND, s_base);
+                    aclnn_mul(ctx, acl_M.get(), acl_g_bc.get(), nullptr);
+                } else {
+                    // g slice [H, 1] at (s,t), one scalar per head
+                    int64_t ne_g[2]     = { 1, H };
+                    size_t  nb_g_src[2] = { (size_t)src_g->nb[0], (size_t)src_g->nb[1] };
+                    size_t  nb_g_tmp[2] = { F32, F32 };
+                    auto acl_g_src = ggml_cann_create_tensor(src_g->data, ACL_FLOAT, F32,
+                                         ne_g, nb_g_src, 2, ACL_FORMAT_ND, g_off);
+                    auto acl_g_exp = ggml_cann_create_tensor(g_exp_alloc.get(), ACL_FLOAT, F32,
+                                         ne_g, nb_g_tmp, 2);
+                    cann_copy(ctx, acl_g_src.get(), acl_g_exp.get());
+                    aclnn_exp(ctx, acl_g_exp.get());
+                    // Broadcast as CANN [H,1,1] → M_h *= exp(g_h)
+                    int64_t ne_g_bc[3] = { 1, 1, H };
+                    size_t  nb_g_bc[3] = { F32, F32, F32 };
+                    auto acl_g_bc = ggml_cann_create_tensor(g_exp_alloc.get(), ACL_FLOAT, F32,
+                                         ne_g_bc, nb_g_bc, 3);
+                    auto acl_M    = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                         ne_M, nb_M, 3, ACL_FORMAT_ND, s_base);
+                    aclnn_mul(ctx, acl_M.get(), acl_g_bc.get(), nullptr);
+                }
+            }
+
+            // ── Step 2: Mk = M @ k_col  [H,S,S]@[H,S,1] → [H,S,1] ─────────
+            {
+                const size_t k_off = (size_t)(s * src_k->nb[3] + t * src_k->nb[2]);
+                size_t nb_k_col[3] = { F32, (size_t)src_k->nb[0], (size_t)src_k->nb[1] };
+                auto acl_M  = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                   ne_M, nb_M, 3, ACL_FORMAT_ND, s_base);
+                auto acl_k  = ggml_cann_create_tensor(src_k->data, ACL_FLOAT, F32,
+                                   ne_col, nb_k_col, 3, ACL_FORMAT_ND, k_off);
+                auto acl_Mk = ggml_cann_create_tensor(mk_alloc.get(), ACL_FLOAT, F32,
+                                   ne_col, nb_col, 3);
+                GGML_CANN_CALL_ACLNN_OP(ctx, BatchMatMul, acl_M.get(), acl_k.get(), acl_Mk.get(), 2);
+            }
+
+            // ── Step 3: delta = (v - Mk) * beta  [H,S] ──────────────────────
+            {
+                const size_t v_off    = (size_t)(s * src_v->nb[3] + t * src_v->nb[2]);
+                const size_t beta_off = (size_t)(s * src_beta->nb[3] + t * src_beta->nb[2]);
+                size_t nb_v[2]    = { (size_t)src_v->nb[0],    (size_t)src_v->nb[1]    };
+                int64_t ne_beta[2] = { 1, H };
+                size_t  nb_beta[2] = { (size_t)src_beta->nb[0], (size_t)src_beta->nb[1] };
+                auto acl_v     = ggml_cann_create_tensor(src_v->data, ACL_FLOAT, F32,
+                                      ne_vec, nb_v, 2, ACL_FORMAT_ND, v_off);
+                auto acl_Mk_sq = ggml_cann_create_tensor(mk_alloc.get(), ACL_FLOAT, F32,
+                                      ne_vec, nb_vec, 2);
+                auto acl_delta = ggml_cann_create_tensor(delta_alloc.get(), ACL_FLOAT, F32,
+                                      ne_vec, nb_vec, 2);
+                auto acl_beta  = ggml_cann_create_tensor(src_beta->data, ACL_FLOAT, F32,
+                                      ne_beta, nb_beta, 2, ACL_FORMAT_ND, beta_off);
+                aclnn_sub(ctx, acl_v.get(), acl_Mk_sq.get(), acl_delta.get());
+                aclnn_mul(ctx, acl_delta.get(), acl_beta.get(), nullptr);
+            }
+
+            // ── Step 4: M += outer(delta, k)  [H,S,1]@[H,1,S] → [H,S,S] ────
+            {
+                const size_t k_off = (size_t)(s * src_k->nb[3] + t * src_k->nb[2]);
+                auto acl_d_col = ggml_cann_create_tensor(delta_alloc.get(), ACL_FLOAT, F32,
+                                      ne_col, nb_col, 3);
+                auto acl_k_row = ggml_cann_create_tensor(src_k->data, ACL_FLOAT, F32,
+                                      ne_row, nb_row, 3, ACL_FORMAT_ND, k_off);
+                auto acl_outer = ggml_cann_create_tensor(outer_alloc.get(), ACL_FLOAT, F32,
+                                      ne_M, nb_M, 3);
+                GGML_CANN_CALL_ACLNN_OP(ctx, BatchMatMul, acl_d_col.get(), acl_k_row.get(), acl_outer.get(), 2);
+                auto acl_M = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                  ne_M, nb_M, 3, ACL_FORMAT_ND, s_base);
+                aclnn_add(ctx, acl_M.get(), acl_outer.get(), nullptr);
+            }
+
+            // ── Step 5: o = M @ q * scale  [H,S,S]@[H,S,1] → [H,S,1] ───────
+            {
+                const size_t q_off    = (size_t)(s * src_q->nb[3] + t * src_q->nb[2]);
+                const size_t attn_off = (size_t)(s * n_tokens * H + t * H) * S_v * F32;
+                size_t nb_q_col[3] = { F32, (size_t)src_q->nb[0], (size_t)src_q->nb[1] };
+                auto acl_M   = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                    ne_M, nb_M, 3, ACL_FORMAT_ND, s_base);
+                auto acl_q   = ggml_cann_create_tensor(src_q->data, ACL_FLOAT, F32,
+                                    ne_col, nb_q_col, 3, ACL_FORMAT_ND, q_off);
+                auto acl_out = ggml_cann_create_tensor(dst->data, ACL_FLOAT, F32,
+                                    ne_col, nb_col, 3, ACL_FORMAT_ND, attn_off);
+                GGML_CANN_CALL_ACLNN_OP(ctx, BatchMatMul, acl_M.get(), acl_q.get(), acl_out.get(), 2);
+                aclnn_muls(ctx, acl_out.get(), scale, nullptr, true);
             }
         }
     }
@@ -4355,31 +4644,32 @@ void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * ds
 
     const bool kda = (src_g->ne[0] == S_v);
 
-    // Check if we can use the fused aclnnRecurrentGatedDeltaRule operator.
-    // Constraints from the operator spec:
-    //   - gk (KDA mode) is not supported in current CANN version
-    //   - Li <= 8  (per-sequence token count)
-    //   - Nk, Nv, Dk, Dv <= 256
-    //   - Q/K/V head counts must match (Nk == Nv, no GQA)
-    //   - No batch-dimension broadcasting for Q/K
-    //   - Input tensors must be contiguous (fused path assumes contiguous layout)
-    const bool use_fused = !kda
-                        && n_tokens <= 8
-                        && S_v <= 256
-                        && H <= 256
-                        && neq1 <= 256
-                        && neq1 == nek1
-                        && neq1 == H
-                        && neq3 == n_seqs
-                        && nek3 == n_seqs
-                        && ggml_is_contiguous(src_q)
-                        && ggml_is_contiguous(src_k)
-                        && ggml_is_contiguous(src_v);
+    // Batched path: batch over all H heads per timestep using BatchMatMul.
+    // Requires non-GQA (neq1==H, nek1==H) and contiguous F32 inputs.
+    // Reduces kernel launches by ~H× vs the naive per-head loop.
+    const bool use_batched = neq1 == H
+                          && nek1 == H
+                          && neq3 == n_seqs
+                          && nek3 == n_seqs
+                          && ggml_is_contiguous(src_q)
+                          && ggml_is_contiguous(src_k)
+                          && ggml_is_contiguous(src_v)
+                          && ggml_is_contiguous(src_g)
+                          && ggml_is_contiguous(src_beta)
+                          && src_q->type == GGML_TYPE_F32;
 
-    if (!use_fused) {
-        ggml_cann_gated_delta_net_naive(ctx, dst);
+    if (use_batched) {
+        ggml_cann_gated_delta_net_batched(ctx, dst);
         return;
     }
+
+    ggml_cann_gated_delta_net_naive(ctx, dst);
+    return;
+
+    // ── Dead code: fused aclnnRecurrentGatedDeltaRule path (disabled) ─────────
+    // Kept for reference; re-enable once the runtime crash is fixed.
+    // Constraints: no KDA, n_tokens<=8, S_v<=256, H<=256, no GQA, contiguous.
+    (void)kda;
 
     const int64_t T     = n_seqs * n_tokens;
     const float   scale = 1.0f / sqrtf((float) S_v);

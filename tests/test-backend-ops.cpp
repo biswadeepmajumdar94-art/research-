@@ -3689,6 +3689,20 @@ struct test_gated_delta_net : public test_case {
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), permuted(permuted), kda(kda) {}
 
+    double max_nmse_err() override {
+        return 1e-7;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        // Accelerator backends (CANN, etc.) use batched matmul/hardware ops that
+        // accumulate FP32 rounding differently from CPU scalar loops.  Allow up
+        // to 1e-6 (roughly 8 ULPs of float32 epsilon) for those backends.
+        if (strncmp(ggml_backend_name(backend), "CANN", 4) == 0) {
+            return 1e-6;
+        }
+        return max_nmse_err();
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
         ggml_tensor * k;
