@@ -848,6 +848,27 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
 void ggml_cann_gated_linear_attn(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Forward Gated Delta Net on the CANN backend.
+ *
+ * Expects dst->src[0..5] = {q, k, v, g, beta, state} with shape conventions:
+ *   q, k: [S_v, H_q/H_k, n_tokens, n_seqs] (contiguous rows)
+ *   v:    [S_v, H, n_tokens, n_seqs]
+ *   g:    [1, H, n_tokens, n_seqs] (scalar gate) or [S_v, H, n_tokens, n_seqs] (KDA)
+ *   beta: [1, H, n_tokens, n_seqs]
+ *   state:[S_v, S_v, H, n_seqs]
+ *
+ * Per token recurrence:
+ *   S_t = exp(g_t) * S_{t-1} + k_t * (v_t - S_{t-1}^T k_t)^T * beta_t
+ *   out_t = S_t^T q_t / sqrt(S_v)
+ *
+ * dst holds both attention outputs and updated state.
+ *
+ * @param ctx Backend context providing stream/allocator utilities.
+ * @param dst Output tensor; src deps are q, k, v, g, beta, state as above.
+ */
+void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Launches an asynchronous task using the memory allocator.
  *
  * This macro submit an asynchronous task on the specified stream.
