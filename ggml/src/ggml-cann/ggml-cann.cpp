@@ -2568,8 +2568,29 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 return true;
             }
         case GGML_OP_SSM_CONV:
-        case GGML_OP_GATED_DELTA_NET:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                // Only the batched path (BatchMatMul over all heads) is efficient.
+                // Non-contiguous / GQA / non-F32 cases fall back to CPU.
+                const ggml_tensor * q    = op->src[0];
+                const ggml_tensor * k    = op->src[1];
+                const ggml_tensor * v    = op->src[2];
+                const ggml_tensor * g    = op->src[3];
+                const ggml_tensor * beta = op->src[4];
+                const int64_t H      = v->ne[1];
+                const int64_t n_seqs = v->ne[3];
+                return q->ne[1] == H
+                    && k->ne[1] == H
+                    && q->ne[3] == n_seqs
+                    && k->ne[3] == n_seqs
+                    && ggml_is_contiguous(q)
+                    && ggml_is_contiguous(k)
+                    && ggml_is_contiguous(v)
+                    && ggml_is_contiguous(g)
+                    && ggml_is_contiguous(beta)
+                    && q->type == GGML_TYPE_F32;
+            }
         default:
             return false;
     }
