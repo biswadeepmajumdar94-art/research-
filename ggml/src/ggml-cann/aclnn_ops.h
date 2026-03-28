@@ -347,6 +347,14 @@ void ggml_cann_cumsum(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 void ggml_cann_tri(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief   Creates a diagonal matrix from a vector using the CANN backend.
+ *
+ * @param ctx The CANN context used for operations.
+ * @param dst The destination tensor. dst->op is `GGML_OP_DIAG`.
+ */
+void ggml_cann_diag(ggml_backend_cann_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief   Fills a tensor with a constant scalar value using the CANN backend.
  *
  * @param ctx The CANN context used for operations.

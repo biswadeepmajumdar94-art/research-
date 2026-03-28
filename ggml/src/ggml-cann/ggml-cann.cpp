@@ -1917,6 +1917,9 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         case GGML_OP_FILL:
             ggml_cann_fill(ctx, dst);
             break;
+        case GGML_OP_DIAG:
+            ggml_cann_diag(ctx, dst);
+            break;
         default:
             return false;
     }
@@ -2605,6 +2608,8 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_TRI:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_FILL:
+            return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32;
         default:
             return false;
