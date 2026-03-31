@@ -3,7 +3,7 @@
 
 #include <sstream>
 
-json common_chat_convert_responses_to_chatcmpl(const json & response_body) {
+json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
     }
@@ -281,7 +281,7 @@ json common_chat_convert_responses_to_chatcmpl(const json & response_body) {
     return chatcmpl_body;
 }
 
-json common_chat_convert_anthropic_to_oai(const json & body) {
+json server_chat_convert_anthropic_to_oai(const json & body) {
     json oai_body;
 
     // Convert system prompt
@@ -503,7 +503,7 @@ json common_chat_convert_anthropic_to_oai(const json & body) {
     return oai_body;
 }
 
-json common_chat_msg_diff_to_json_oaicompat(const common_chat_msg_diff & diff) {
+json server_chat_msg_diff_to_json_oaicompat(const common_chat_msg_diff & diff) {
     json delta = json::object();
     if (!diff.reasoning_content_delta.empty()) {
         delta["reasoning_content"] = diff.reasoning_content_delta;
