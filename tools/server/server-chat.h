@@ -4,14 +4,14 @@
 
 #include "chat.h"
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 using json = nlohmann::ordered_json;
 
 // Convert OpenAI Responses API format to OpenAI Chat Completions API format
-json common_chat_convert_responses_to_chatcmpl(const json & body);
+json server_chat_convert_responses_to_chatcmpl(const json & body);
 
 // Convert Anthropic Messages API format to OpenAI Chat Completions API format
-json common_chat_convert_anthropic_to_oai(const json & body);
+json server_chat_convert_anthropic_to_oai(const json & body);
 
-json common_chat_msg_diff_to_json_oaicompat(const common_chat_msg_diff & diff);
+json server_chat_msg_diff_to_json_oaicompat(const common_chat_msg_diff & diff);
