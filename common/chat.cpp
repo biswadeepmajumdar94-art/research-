@@ -406,12 +406,11 @@ json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & t
     for (const auto & tool : tools) {
         result.push_back({
             { "type",     "function" },
-            { "function",
-             {
-                  { "name", tool.name },
-                  { "description", tool.description },
-                  { "parameters", json::parse(tool.parameters) },
-              }                      },
+            { "function", {
+                { "name", tool.name },
+                { "description", tool.description },
+                { "parameters", json::parse(tool.parameters) },
+            }},
         });
     }
     return result;
