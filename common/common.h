@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ggml-opt.h"
+#include "ggml-profiler.h"
 #include "ggml.h"
 #include "llama-cpp.h"
 
@@ -437,6 +438,7 @@ struct common_params {
     int32_t main_gpu           = 0;    // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};  // how split tensors should be distributed across GPUs
     bool    fit_params         = true; // whether to fit unset model/context parameters to free device memory
+    bool    with_backends      = false; // export graph ops with backend assignments
     int32_t fit_params_min_ctx = 4096; // minimum context size to set when trying to reduce memory use
 
     // margin per device in bytes for fitting parameters to free memory:
@@ -669,6 +671,10 @@ struct common_params {
     std::string cvector_negative_file = "tools/cvector-generator/negative.txt";
 
     bool spm_infill = false; // suffix/prefix/middle pattern for infill
+
+    // profiling
+    bool        profiling = false;  // enable cross-backend profiling
+    std::string profiling_output;   // path to write profiling JSON output (empty = stdout)
 
     // batched-bench params
     bool batched_bench_output_jsonl = false;
