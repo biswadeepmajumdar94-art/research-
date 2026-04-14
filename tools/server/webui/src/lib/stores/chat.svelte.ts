@@ -770,8 +770,7 @@ class ChatStore {
 
 		const perChatOverrides = conversationsStore.activeConversation?.mcpServerOverrides;
 
-		const agenticConfig = agenticStore.getConfig(config(), perChatOverrides);
-		if (agenticConfig.enabled) {
+		{
 			const agenticResult = await agenticStore.runAgenticFlow({
 				conversationId: convId,
 				messages: allMessages,
@@ -783,7 +782,6 @@ class ChatStore {
 			if (agenticResult.handled) return;
 		}
 
-		// Non-agentic path: direct streaming into the single assistant message
 		await ChatService.sendMessage(
 			allMessages,
 			{

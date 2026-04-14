@@ -10,6 +10,8 @@ export const SETTINGS_SECTION_TITLES = {
 	SAMPLING: 'Sampling',
 	PENALTIES: 'Penalties',
 	IMPORT_EXPORT: 'Import/Export',
+	AGENTIC: 'Agentic',
+	TOOLS: 'Tools',
 	MCP: 'MCP',
 	DEVELOPER: 'Developer'
 } as const;
