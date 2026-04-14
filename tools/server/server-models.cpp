@@ -7,6 +7,8 @@
 #include <cpp-httplib/httplib.h> // TODO: remove this once we use HTTP client from download.h
 #include <sheredom/subprocess.h>
 
+#include "../../src/llama-ext.h"
+
 #include <functional>
 #include <algorithm>
 #include <thread>
@@ -93,6 +95,7 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_API_KEY");
     preset.unset_option("LLAMA_ARG_MODELS_DIR");
     preset.unset_option("LLAMA_ARG_MODELS_MAX");
+    preset.unset_option("LLAMA_ARG_MODELS_MEMORY_MARGIN");
     preset.unset_option("LLAMA_ARG_MODELS_PRESET");
     preset.unset_option("LLAMA_ARG_MODELS_AUTOLOAD");
     if (unset_model_args) {
@@ -179,6 +182,25 @@ server_models::server_models(
         LOG_WRN("failed to get server executable path: %s\n", e.what());
         LOG_WRN("using original argv[0] as fallback: %s\n", argv[0]);
     }
+
+    const uint64_t memory_margin = (uint64_t)base_params.models_memory_margin * 1024 * 1024;
+
+    if (memory_margin > 0) {
+        const size_t n_devs = ggml_backend_dev_count();
+        for (size_t i = 0; i < n_devs; i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            size_t free, total;
+            ggml_backend_dev_memory(dev, &free, &total);
+            if (total > 0) {
+                const uint64_t available = (free > memory_margin) ? free - memory_margin : 0;
+                available_memory_per_device[dev] = available;
+                SRV_DBG("device %s: available memory after margin=%lu MiB\n",
+                    ggml_backend_dev_name(dev),
+                    (unsigned long)(available / (1024 * 1024)));
+            }
+        }
+    }
+
     load_models();
 }
 
@@ -294,16 +316,17 @@ void server_models::load_models() {
     // convert presets to server_model_meta and add to mapping
     for (const auto & preset : final_presets) {
         server_model_meta meta{
-            /* preset       */ preset.second,
-            /* name         */ preset.first,
-            /* aliases      */ {},
-            /* tags         */ {},
-            /* port         */ 0,
-            /* status       */ SERVER_MODEL_STATUS_UNLOADED,
-            /* last_used    */ 0,
-            /* args         */ std::vector<std::string>(),
-            /* exit_code    */ 0,
-            /* stop_timeout */ DEFAULT_STOP_TIMEOUT,
+            /* preset            */ preset.second,
+            /* name              */ preset.first,
+            /* aliases           */ {},
+            /* tags              */ {},
+            /* port              */ 0,
+            /* status            */ SERVER_MODEL_STATUS_UNLOADED,
+            /* last_used         */ 0,
+            /* memory_per_device */ {},
+            /* args              */ std::vector<std::string>(),
+            /* exit_code         */ 0,
+            /* stop_timeout      */ DEFAULT_STOP_TIMEOUT,
         };
         add_model(std::move(meta));
     }
@@ -494,44 +517,159 @@ std::vector<server_model_meta> server_models::get_all_meta() {
     return result;
 }
 
-void server_models::unload_lru() {
-    if (base_params.models_max <= 0) {
-        return; // no limit
-    }
-    // remove one of the servers if we passed the models_max (least recently used - LRU)
-    std::string lru_model_name = "";
-    int64_t lru_last_used = ggml_time_ms();
-    size_t count_active = 0;
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        for (const auto & m : mapping) {
-            if (m.second.meta.is_running()) {
-                count_active++;
-                if (m.second.meta.last_used < lru_last_used) {
-                    lru_model_name = m.first;
-                    lru_last_used = m.second.meta.last_used;
-                }
+uint64_t server_models::get_memory_exceeded(const model_memory_map & new_model_memory_per_device) const {
+    model_memory_map total_memory_per_device;
+    for (const auto & m : mapping) {
+        if (m.second.meta.is_running()) {
+            for (const auto & [key, value] : m.second.meta.memory_usage_per_device) {
+                total_memory_per_device[key] += value;
             }
         }
     }
-    if (!lru_model_name.empty() && count_active >= (size_t)base_params.models_max) {
-        SRV_INF("models_max limit reached, removing LRU name=%s\n", lru_model_name.c_str());
-        unload(lru_model_name);
-        // wait for unload to complete
-        {
-            std::unique_lock<std::mutex> lk(mutex);
-            cv.wait(lk, [this, &lru_model_name]() {
-                return mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
-            });
+
+    auto get = [](const model_memory_map & m, ggml_backend_dev_t k) {
+        auto it = m.find(k);
+        return it != m.end() ? it->second : 0;
+    };
+
+    size_t count_memory_exceeded = 0;
+
+    for (const auto & [key, limit] : available_memory_per_device) {
+        const uint64_t total_memory = get(total_memory_per_device, key);
+        const uint64_t new_memory = get(new_model_memory_per_device, key);
+        SRV_DBG("device %s: total=%lu MB, new=%lu MB, limit=%lu MB\n",
+            ggml_backend_dev_name(key),
+            (unsigned long)(total_memory / (1024 * 1024)),
+            (unsigned long)(new_memory / (1024 * 1024)),
+            (unsigned long)(limit / (1024 * 1024)));
+
+        if (total_memory + new_memory > limit) {
+            count_memory_exceeded++;
         }
     }
+
+    return count_memory_exceeded;
+}
+
+void server_models::unload_lru(const model_memory_map & new_model_memory_per_device) {
+    const bool check_memory = base_params.models_memory_margin > 0 && !available_memory_per_device.empty();
+
+    if (base_params.models_max <= 0 && !check_memory) {
+        return; // no limit
+    }
+
+    while (true) {
+        std::string lru_model_name = "";
+        int64_t lru_last_used = ggml_time_ms();
+        size_t count_active = 0;
+        size_t count_memory_exceeded = 0;
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            for (const auto & m : mapping) {
+                if (m.second.meta.is_running()) {
+                    count_active++;
+                    if (m.second.meta.last_used < lru_last_used) {
+                        lru_model_name = m.first;
+                        lru_last_used = m.second.meta.last_used;
+                    }
+                }
+            }
+            count_memory_exceeded = get_memory_exceeded(new_model_memory_per_device);
+        }
+        bool count_exceeded = base_params.models_max > 0 &&
+                              (count_active + 1) > (size_t)base_params.models_max;
+
+        if (!lru_model_name.empty() && (count_exceeded || count_memory_exceeded > 0)) {
+            SRV_INF("limits reached (count=%zu, memory margin exceeded on %zu device(s)), removing LRU name=%s\n",
+                    count_active, count_memory_exceeded,  lru_model_name.c_str());
+            unload(lru_model_name);
+            // wait for unload to complete
+            {
+                std::unique_lock<std::mutex> lk(mutex);
+                cv.wait(lk, [this, &lru_model_name]() {
+                    return mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
+                });
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+static model_memory_map get_model_memory_per_device(const common_preset& preset) {
+    common_params params;
+    preset.apply_to_params(params);
+
+    if(params.model.path.empty()) {
+        return {};
+    }
+
+    struct log_ud_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original;
+        ggml_log_level min_level;
+    } log_ud;
+    llama_log_get(&log_ud.original.callback, &log_ud.original.user_data);
+    log_ud.min_level = GGML_LOG_LEVEL_WARN;
+
+    llama_log_set([](ggml_log_level level, const char * text, void * ud) {
+        log_ud_t * d = (log_ud_t *) ud;
+        const ggml_log_level eff = level >= d->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+        d->original.callback(eff, text, d->original.user_data);
+    }, &log_ud);
+
+    llama_model_params mparams = common_model_params_to_llama(params);
+    mparams.no_alloc = true;
+    mparams.use_mmap = false;
+    mparams.use_mlock = false;
+
+    llama_model_ptr model{llama_model_load_from_file(params.model.path.c_str(), mparams)};
+
+    if (!model) {
+        llama_log_set(log_ud.original.callback, log_ud.original.user_data);
+        return {};
+    }
+
+    llama_context_params cparams = common_context_params_to_llama(params);
+    llama_context_ptr ctx{llama_init_from_model(model.get(), cparams)};
+    llama_log_set(log_ud.original.callback, log_ud.original.user_data);
+
+    if (!ctx) {
+        return {};
+    }
+
+    model_memory_map result;
+    const size_t n_devs = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_devs; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        uint64_t bytes = llama_context_device_memory(ctx.get(), dev);
+        if (bytes > 0) {
+            result[dev] = bytes;
+        }
+    }
+
+    return result;
 }
 
 void server_models::load(const std::string & name) {
     if (!has_model(name)) {
         throw std::runtime_error("model name=" + name + " is not found");
     }
-    unload_lru();
+
+    model_memory_map new_model_memory_per_device;
+    if (base_params.models_memory_margin > 0) {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto & meta = mapping[name].meta;
+        if (meta.memory_usage_per_device.empty()) {
+            meta.memory_usage_per_device = get_model_memory_per_device(meta.preset);
+        }
+
+        new_model_memory_per_device = meta.memory_usage_per_device;
+    }
+
+    unload_lru(new_model_memory_per_device);
 
     std::lock_guard<std::mutex> lk(mutex);
 
@@ -545,14 +683,16 @@ void server_models::load(const std::string & name) {
     // exceeding models_max. Without this, the window between unload_lru()
     // releasing its lock and this lock_guard acquiring allows multiple
     // threads to each observe capacity and all proceed to load.
-    if (base_params.models_max > 0) {
+    if (base_params.models_max > 0 || base_params.models_memory_margin > 0) {
         size_t count_active = 0;
         for (const auto & m : mapping) {
             if (m.second.meta.is_running()) {
                 count_active++;
             }
         }
-        if (count_active >= (size_t)base_params.models_max) {
+        bool count_exceeded = base_params.models_max > 0 && count_active >= (size_t)base_params.models_max;
+        bool memory_exceeded = get_memory_exceeded(new_model_memory_per_device) > 0;
+        if (count_exceeded || memory_exceeded) {
             throw std::runtime_error("model limit reached, try again later");
         }
     }
