@@ -1142,6 +1142,26 @@ json oaicompat_chat_params_parse(
     return llama_params;
 }
 
+static json responses_make_text_content(const std::string & text) {
+    return json {
+        {"text", text},
+        {"type", "text"},
+    };
+}
+
+static void responses_append_recovery_text(
+        std::vector<json> & chatcmpl_content,
+        const std::string & role,
+        const std::string & item_type,
+        const std::string & detail) {
+    SRV_WRN(
+            "responses recovery: role='%s', item_type='%s', action='inject_text', detail='%s'\n",
+            role.c_str(),
+            item_type.c_str(),
+            detail.c_str());
+    chatcmpl_content.push_back(responses_make_text_content("[responses recovery: " + detail + "]"));
+}
+
 json convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
@@ -1203,13 +1223,15 @@ json convert_responses_to_chatcmpl(const json & response_body) {
             ) {
                 // #responses_create-input-input_item_list-item-input_message
                 std::vector<json> chatcmpl_content;
+                const std::string role = item.at("role").get<std::string>();
 
                 for (const json & input_item : item.at("content")) {
                     const std::string type = json_value(input_item, "type", std::string());
 
                     if (type == "input_text") {
                         if (!input_item.contains("text")) {
-                            throw std::invalid_argument("'Input text' requires 'text'");
+                            responses_append_recovery_text(chatcmpl_content, role, type, "input_text item missing text");
+                            continue;
                         }
                         chatcmpl_content.push_back({
                             {"text", input_item.at("text")},
@@ -1218,9 +1240,9 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                     } else if (type == "input_image") {
                         // While `detail` is marked as required,
                         // it has default value("auto") and can be omitted.
-
                         if (!input_item.contains("image_url")) {
-                            throw std::invalid_argument("'image_url' is required");
+                            responses_append_recovery_text(chatcmpl_content, role, type, "input_image item missing image_url");
+                            continue;
                         }
                         chatcmpl_content.push_back({
                             {"image_url", json {
@@ -1229,23 +1251,33 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                             {"type", "image_url"},
                         });
                     } else if (type == "input_file") {
-                        throw std::invalid_argument("'input_file' is not supported by llamacpp at this moment");
-                        // if (input_item.contains("file_url")) {
-                        //     // chat completion API does not support file_url
-                        //     throw std::invalid_argument("'file_url' is not supported");
-                        // }
-                        // if (!input_item.contains("file_data") || !input_item.contains("filename")) {
-                        //     throw std::invalid_argument("Both 'file_data' and 'filename' are required");
-                        // }
-                        // chatcmpl_content.push_back({
-                        //     {"file", json {
-                        //         {"file_data", input_item.at("file_data")},
-                        //         {"filename",  input_item.at("filename")},
-                        //     }},
-                        //     {"type", "file"},
-                        // });
+                        // input_file is not natively supported by the chat completions API.
+                        // Instead of rejecting the entire request, render as text so multi-turn
+                        // conversations that include file references can still proceed.
+                        if (input_item.contains("file_data") && input_item.at("file_data").is_string()) {
+                            std::string label;
+                            if (input_item.contains("filename") && input_item.at("filename").is_string()) {
+                                label = "[file: " + input_item.at("filename").get<std::string>() + "]\n";
+                            }
+                            chatcmpl_content.push_back({
+                                {"text", label + input_item.at("file_data").get<std::string>()},
+                                {"type", "text"},
+                            });
+                        } else if (input_item.contains("filename") && input_item.at("filename").is_string()) {
+                            chatcmpl_content.push_back({
+                                {"text", "[file: " + input_item.at("filename").get<std::string>() + "]"},
+                                {"type", "text"},
+                            });
+                        } else {
+                            responses_append_recovery_text(chatcmpl_content, role, type, "input_file item missing file_data and filename");
+                        }
                     } else {
-                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', or 'input_file'");
+                        const std::string item_type = type.empty() ? std::string("unknown") : type;
+                        responses_append_recovery_text(
+                                chatcmpl_content,
+                                role,
+                                item_type,
+                                "unsupported input content type " + item_type);
                     }
                 }
 
@@ -1255,45 +1287,67 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                 if (item.contains("status")) {
                     item.erase("status");
                 }
+                // Merge system/developer messages into the first system message.
+                // Many model templates (e.g. Qwen) require all system content at
+                // position 0 and reject system messages elsewhere in the conversation.
+                if (item.at("role") == "system" || item.at("role") == "developer") {
+                    if (!chatcmpl_messages.empty() && chatcmpl_messages[0].value("role", "") == "system") {
+                        auto & first_msg = chatcmpl_messages[0];
+                        // Convert string content to array format if needed
+                        if (first_msg["content"].is_string()) {
+                            std::string old_text = first_msg["content"].get<std::string>();
+                            first_msg["content"] = json::array({json{{"text", old_text}, {"type", "text"}}});
+                        }
+                        auto & first_content = first_msg["content"];
+                        for (const auto & part : chatcmpl_content) {
+                            first_content.push_back(part);
+                        }
+                        continue; // merged, don't push a separate message
+                    }
+                    item["role"] = "system";
+                }
                 item["content"] = chatcmpl_content;
 
                 chatcmpl_messages.push_back(item);
             } else if (exists_and_is_array(item, "content") &&
                 exists_and_is_string(item, "role") &&
                 item.at("role") == "assistant" &&
-                // exists_and_is_string(item, "status") &&
-                // (item.at("status") == "in_progress" ||
-                //     item.at("status") == "completed" ||
-                //     item.at("status") == "incomplete") &&
-                // item["status"] not sent by codex-cli
-                exists_and_is_string(item, "type") &&
-                item.at("type") == "message"
+                // status not checked (not always present, e.g. codex-cli omits it)
+                // type == "message" for OutputMessage, absent for EasyInputMessage
+                (!item.contains("type") || item.at("type") == "message")
             ) {
                 // #responses_create-input-input_item_list-item-output_message
-                auto chatcmpl_content = json::array();
+                // Also handles AssistantMessageItemParam / EasyInputMessage with role "assistant"
+                std::vector<json> chatcmpl_content;
+                const std::string role = item.at("role").get<std::string>();
 
                 for (const auto & output_text : item.at("content")) {
                     const std::string type = json_value(output_text, "type", std::string());
-                    if (type == "output_text") {
+                    if (type == "output_text" || type == "input_text") {
                         if (!exists_and_is_string(output_text, "text")) {
-                            throw std::invalid_argument("'Output text' requires 'text'");
-                            // Ignore annotations and logprobs for now
-                            chatcmpl_content.push_back({
-                                {"text", output_text.at("text")},
-                                {"type", "text"},
-                            });
+                            responses_append_recovery_text(chatcmpl_content, role, type, type + " item missing text");
+                            continue;
                         }
+                        chatcmpl_content.push_back({
+                            {"text", output_text.at("text")},
+                            {"type", "text"},
+                        });
                     } else if (type == "refusal") {
                         if (!exists_and_is_string(output_text, "refusal")) {
-                            throw std::invalid_argument("'Refusal' requires 'refusal'");
-                            // Ignore annotations and logprobs for now
-                            chatcmpl_content.push_back({
-                                {"refusal", output_text.at("refusal")},
-                                {"type", "refusal"},
-                            });
+                            responses_append_recovery_text(chatcmpl_content, role, type, "refusal item missing refusal");
+                            continue;
                         }
+                        chatcmpl_content.push_back({
+                            {"refusal", output_text.at("refusal")},
+                            {"type", "refusal"},
+                        });
                     } else {
-                        throw std::invalid_argument("'type' must be one of 'output_text' or 'refusal'");
+                        const std::string item_type = type.empty() ? std::string("unknown") : type;
+                        responses_append_recovery_text(
+                                chatcmpl_content,
+                                role,
+                                item_type,
+                                "unsupported assistant content type " + item_type);
                     }
                 }
 
@@ -1303,7 +1357,9 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                         prev_msg["content"] = json::array();
                     }
                     auto & prev_content = prev_msg["content"];
-                    prev_content.insert(prev_content.end(), chatcmpl_content.begin(), chatcmpl_content.end());
+                    for (const auto & part : chatcmpl_content) {
+                        prev_content.push_back(part);
+                    }
                 } else {
                     item.erase("status");
                     item.erase("type");
@@ -1354,7 +1410,8 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                     json chatcmpl_outputs = item.at("output");
                     for (json & chatcmpl_output : chatcmpl_outputs) {
                         if (!chatcmpl_output.contains("type") || chatcmpl_output.at("type") != "input_text") {
-                            throw std::invalid_argument("Output of tool call should be 'Input text'");
+                            SRV_DBG("responses compat: item_type='%s', action='treat_tool_output_as_text'\n",
+                                    json_value(chatcmpl_output, "type", std::string("missing")).c_str());
                         }
                         chatcmpl_output["type"] = "text";
                     }
@@ -1371,28 +1428,37 @@ json convert_responses_to_chatcmpl(const json & response_body) {
                 item.at("type") == "reasoning") {
                 // #responses_create-input-input_item_list-item-reasoning
 
-                if (!exists_and_is_array(item, "content")) {
-                    throw std::invalid_argument("item['content'] is not an array");
+                // content can be: null, omitted, a string, or array of {type, text} objects.
+                // Codex may send content:null or omit it entirely (issue openai/codex#11834).
+                // OpenCode may send content as a plain string.
+                // The spec uses array format: [{"type":"reasoning_text","text":"..."}].
+                // encrypted_content (opaque string) is accepted but ignored for local models.
+                std::string reasoning_text;
+                if (!item.contains("content") || item.at("content").is_null()) {
+                    // null or missing content — skip (encrypted_content only, or empty reasoning)
+                } else if (item.at("content").is_string()) {
+                    reasoning_text = item.at("content").get<std::string>();
+                } else if (item.at("content").is_array() && !item.at("content").empty()
+                           && exists_and_is_string(item.at("content")[0], "text")) {
+                    reasoning_text = item.at("content")[0].at("text").get<std::string>();
                 }
-                if (item.at("content").empty()) {
-                    throw std::invalid_argument("item['content'] is empty");
-                }
-                if (!exists_and_is_string(item.at("content")[0], "text")) {
-                    throw std::invalid_argument("item['content']['text'] is not a string");
-                }
+                // else: empty array or unrecognized format — treat as empty reasoning
 
                 if (merge_prev) {
                     auto & prev_msg = chatcmpl_messages.back();
-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
+                    prev_msg["reasoning_content"] = reasoning_text;
                 } else {
                     chatcmpl_messages.push_back(json {
                         {"role", "assistant"},
                         {"content", json::array()},
-                        {"reasoning_content", item.at("content")[0].at("text")},
+                        {"reasoning_content", reasoning_text},
                     });
                 }
             } else {
-                throw std::invalid_argument("Cannot determine type of 'item'");
+                // Skip unrecognized top-level item types (e.g. future API additions)
+                // rather than rejecting the entire multi-turn request.
+                const std::string item_type = json_value(item, "type", std::string("unknown"));
+                SRV_DBG("responses compat: item_type='%s', action='skip_unrecognized_top_level_item'\n", item_type.c_str());
             }
         }
     } else {
@@ -1407,11 +1473,17 @@ json convert_responses_to_chatcmpl(const json & response_body) {
         }
         std::vector<json> chatcmpl_tools;
         for (json resp_tool : response_body.at("tools")) {
-            json chatcmpl_tool;
+            const std::string tool_type = json_value(resp_tool, "type", std::string());
 
-            if (json_value(resp_tool, "type", std::string()) != "function") {
-                throw std::invalid_argument("'type' of tool must be 'function'");
+            // Skip non-function tools (e.g. web_search, code_interpreter)
+            // sent by clients like Codex CLI — these are provider-specific
+            // and cannot be converted to chat completions function tools
+            if (tool_type != "function") {
+                SRV_DBG("responses compat: item_type='%s', action='skip_unsupported_tool'\n", tool_type.c_str());
+                continue;
             }
+
+            json chatcmpl_tool;
             resp_tool.erase("type");
             chatcmpl_tool["type"] = "function";
 
@@ -1422,12 +1494,23 @@ json convert_responses_to_chatcmpl(const json & response_body) {
             chatcmpl_tools.push_back(chatcmpl_tool);
         }
         chatcmpl_body.erase("tools");
-        chatcmpl_body["tools"] = chatcmpl_tools;
+        if (!chatcmpl_tools.empty()) {
+            chatcmpl_body["tools"] = chatcmpl_tools;
+        }
     }
 
     if (response_body.contains("max_output_tokens")) {
         chatcmpl_body.erase("max_output_tokens");
         chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
+    }
+
+    // Strip Responses-only keys that have no chat completions equivalent
+    // (e.g. Codex CLI sends store, include, prompt_cache_key, web_search)
+    for (const char * key : {
+        "store", "include", "prompt_cache_key", "web_search",
+        "text", "truncation", "metadata",
+    }) {
+        chatcmpl_body.erase(key);
     }
 
     return chatcmpl_body;
