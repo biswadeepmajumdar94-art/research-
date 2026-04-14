@@ -533,6 +533,11 @@ jobs:
         run: |
           sudo apt install intel-oneapi-mkl-devel
 
+      - name: install Level Zero SDK
+        shell: bash
+        run: |
+          sudo apt install -y level-zero level-zero-devel
+
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
@@ -581,6 +586,11 @@ jobs:
         shell: bash
         run: |
           sudo apt install intel-oneapi-mkl-devel
+
+      - name: install Level Zero SDK
+        shell: bash
+        run: |
+          sudo apt install -y level-zero level-zero-devel
 
       - name: Clone
         id: checkout
@@ -920,6 +930,15 @@ jobs:
       - name: Install
         run:  |
           scripts/install-oneapi.bat $WINDOWS_BASEKIT_URL $WINDOWS_DPCPP_MKL
+
+      - name: Install Level Zero SDK
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/oneapi-src/level-zero/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -like "level-zero-win-sdk*.zip" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "level-zero-win-sdk.zip"
+          Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:\level-zero-sdk" -Force
+          echo "LEVEL_ZERO_V1_SDK_PATH=C:\level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       # TODO: add ssl support ; we will also need to modify win-build-sycl.bat to accept user-specified args
 
